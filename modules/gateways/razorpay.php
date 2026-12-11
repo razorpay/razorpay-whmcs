@@ -255,6 +255,23 @@ function razorpay_link($params)
         }
     }
 
+    // Escape everything interpolated into HTML attributes: client details are user-controlled.
+    $esc = function ($value) {
+        return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
+    };
+
+    $callbackUrl          = $esc($callbackUrl);
+    $invoiceId            = $esc($invoiceId);
+    $keyId                = $esc($keyId);
+    $amount               = $esc($amount);
+    $currencyCode         = $esc($currencyCode);
+    $razorpayOrderId      = $esc($razorpayOrderId);
+    $name                 = $esc($name);
+    $email                = $esc($email);
+    $contact              = $esc($contact);
+    $whmcsVersion         = $esc($whmcsVersion);
+    $razorpayWHMCSVersion = $esc($razorpayWHMCSVersion);
+
     return <<<EOT
 <form name="razorpay-form" id="razorpay-form" action="$callbackUrl" method="POST">
     <input type="hidden" name="merchant_order_id" id="merchant_order_id" value="$invoiceId"/>
