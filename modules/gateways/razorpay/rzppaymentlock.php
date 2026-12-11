@@ -22,13 +22,22 @@ class RZPPaymentLock
      * request ends, including on exit/die (WHMCS's checkCb* helpers die).
      *
      * @param  string $paymentId
-     * @return bool   true if the lock is held
+     * @return bool   true if the lock is held; false on timeout or database error
      */
     public static function acquire($paymentId)
     {
         $lockName = self::lockName($paymentId);
 
-        $row = Capsule::selectOne('SELECT GET_LOCK(?, ?) AS acquired', [$lockName, self::LOCK_TIMEOUT_SECONDS]);
+        try
+        {
+            $row = Capsule::selectOne('SELECT GET_LOCK(?, ?) AS acquired', [$lockName, self::LOCK_TIMEOUT_SECONDS]);
+        }
+        catch (Exception $e)
+        {
+            // Callers treat false as "not acquired": nothing is credited and the
+            // failure is logged, instead of an uncaught exception (HTTP 500).
+            return false;
+        }
 
         if ((isset($row->acquired) === false) or ((int) $row->acquired !== 1))
         {

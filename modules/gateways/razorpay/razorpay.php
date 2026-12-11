@@ -80,36 +80,13 @@ catch (Errors\SignatureVerificationError $e)
 // Validate Callback Invoice ID.
 $merchant_order_id = checkCbInvoiceID($merchant_order_id, $gatewayParams['name']);
 
-// Serialise concurrent callbacks/webhooks for this payment; the checks below and
-// addInvoicePayment() must run as one unit or a replayed callback credits twice.
-if (RZPPaymentLock::acquire($razorpay_payment_id) === false)
-{
-    logTransaction($gatewayParams["name"], $razorpay_payment_id, "Unsuccessful - Could not acquire payment lock");
-    redirectToInvoice($invoiceUrl);
-}
-
-if (RZPPaymentLock::isRecorded($razorpay_payment_id) === true)
-{
-    redirectToInvoice($invoiceUrl);
-}
-
-# Fetch invoice to check whether it is already paid
-$invoice = mysql_fetch_assoc(select_query('tblinvoices', 'status,userid', array("id" => $merchant_order_id)));
-
-if ($invoice['status'] === 'Paid')
-{
-    logTransaction($gatewayParams["name"], $_POST, "Invoice already paid - payment not recorded. Please check razorpay dashboard for Payment id: " . $razorpay_payment_id);
-    redirectToInvoice($invoiceUrl);
-}
-
 // Credit what Razorpay actually holds for this payment, not the invoice total.
-try
+// Fetched before taking the payment lock, so a slow Razorpay API call never holds it.
+$payment = fetchPaymentWithRetry($gatewayParams, $razorpay_payment_id);
+
+if ($payment === null)
 {
-    $payment = getApiInstance($gatewayParams['keyId'], $gatewayParams['keySecret'])->payment->fetch($razorpay_payment_id);
-}
-catch (Exception $e)
-{
-    logTransaction($gatewayParams["name"], $e->getMessage(), "Unsuccessful - Fetch payment failed. Please check razorpay dashboard for Payment id: " . $razorpay_payment_id);
+    logTransaction($gatewayParams["name"], $razorpay_payment_id, "Unsuccessful - Could not fetch payment from Razorpay. Payment NOT recorded: the order.paid webhook will record it if enabled, otherwise add it manually. Payment id: " . $razorpay_payment_id);
     redirectToInvoice($invoiceUrl);
 }
 
@@ -130,14 +107,38 @@ $amountPaid = round(((int) $payment['amount']) / 100, 2);
 
 // When "Convert To For Processing" is set, the Razorpay order is in the gateway
 // currency; convert back to the client's (invoice) currency before crediting.
+// Both convertto and tblclients.currency are currency ids.
 if (empty($gatewayParams['convertto']) === false)
 {
-    $client = mysql_fetch_assoc(select_query('tblclients', 'currency', array("id" => $invoice['userid'])));
+    $invoiceOwner = mysql_fetch_assoc(select_query('tblinvoices', 'userid', array("id" => $merchant_order_id)));
+    $client       = mysql_fetch_assoc(select_query('tblclients', 'currency', array("id" => $invoiceOwner['userid'])));
 
     if ((int) $client['currency'] !== (int) $gatewayParams['convertto'])
     {
         $amountPaid = convertCurrency($amountPaid, $gatewayParams['convertto'], $client['currency']);
     }
+}
+
+// Serialise concurrent callbacks/webhooks for this payment; the checks below and
+// addInvoicePayment() must run as one unit or a replayed callback credits twice.
+if (RZPPaymentLock::acquire($razorpay_payment_id) === false)
+{
+    logTransaction($gatewayParams["name"], $razorpay_payment_id, "Unsuccessful - Could not acquire payment lock");
+    redirectToInvoice($invoiceUrl);
+}
+
+if (RZPPaymentLock::isRecorded($razorpay_payment_id) === true)
+{
+    redirectToInvoice($invoiceUrl);
+}
+
+# Fetch invoice to check whether it is already paid
+$invoice = mysql_fetch_assoc(select_query('tblinvoices', 'status', array("id" => $merchant_order_id)));
+
+if ($invoice['status'] === 'Paid')
+{
+    logTransaction($gatewayParams["name"], $_POST, "Invoice already paid - payment not recorded. Please check razorpay dashboard for Payment id: " . $razorpay_payment_id);
+    redirectToInvoice($invoiceUrl);
 }
 
 # Successful
@@ -163,6 +164,36 @@ function redirectToInvoice($invoiceUrl)
 function getApiInstance($key,$keySecret)
 {
     return new Api($key, $keySecret);
+}
+
+/**
+ * Fetch a payment from Razorpay, retrying transient failures. Razorpay does not
+ * retry the browser callback, so one failed fetch would otherwise leave a paid
+ * invoice unpaid until the webhook (if enabled) arrives.
+ * @return \Razorpay\Api\Payment|null null when every attempt failed
+ */
+function fetchPaymentWithRetry($gatewayParams, $paymentId, $attempts = 3)
+{
+    $api = getApiInstance($gatewayParams['keyId'], $gatewayParams['keySecret']);
+
+    for ($attempt = 1; $attempt <= $attempts; $attempt++)
+    {
+        try
+        {
+            return $api->payment->fetch($paymentId);
+        }
+        catch (Exception $e)
+        {
+            logTransaction($gatewayParams["name"], $e->getMessage(), "Fetch payment attempt " . $attempt . "/" . $attempts . " failed for Payment id: " . $paymentId);
+
+            if ($attempt < $attempts)
+            {
+                sleep(1);
+            }
+        }
+    }
+
+    return null;
 }
 
 /**
