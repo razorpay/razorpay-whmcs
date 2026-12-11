@@ -5,6 +5,7 @@ require_once __DIR__ . '/../../../init.php';
 require_once __DIR__ . '/../../../includes/gatewayfunctions.php';
 require_once __DIR__ . '/../../../includes/invoicefunctions.php';
 require_once __DIR__ . '/razorpay-sdk/Razorpay.php';
+require_once __DIR__ . '/rzppaymentlock.php';
 
 use Razorpay\Api\Api;
 use Razorpay\Api\Errors;
@@ -121,6 +122,17 @@ function orderPaid(array $data, $gatewayParams)
     // Validate Callback Invoice ID.
     $merchant_order_id = checkCbInvoiceID($orderId, $gatewayParams['name']);
     
+    // Serialise with the callback (and webhook retries) for this payment, so the
+    // duplicate check and addInvoicePayment() cannot interleave.
+    if (RZPPaymentLock::acquire($razorpayPaymentId) === false)
+    {
+        logTransaction($gatewayParams['name'], $razorpayPaymentId, "Unsuccessful - Could not acquire payment lock");
+
+        // Non-2xx so Razorpay retries the webhook later.
+        header('HTTP/1.1 503 Service Unavailable', true, 503);
+        return;
+    }
+
     // Check Callback Transaction ID.
     checkCbTransID($razorpayPaymentId);
 

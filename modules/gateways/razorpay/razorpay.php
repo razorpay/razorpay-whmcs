@@ -13,6 +13,7 @@ require_once __DIR__ . '/../../../includes/gatewayfunctions.php';
 require_once __DIR__ . '/../../../includes/invoicefunctions.php';
 require_once __DIR__ . '/razorpay-sdk/Razorpay.php';
 require_once __DIR__ . '/rzpordermapping.php';
+require_once __DIR__ . '/rzppaymentlock.php';
 
 use Razorpay\Api\Api;
 use Razorpay\Api\Errors;
@@ -29,40 +30,41 @@ if (!$gatewayParams['type'])
     die("Module Not Activated");
 }
 
-// Retrieve data returned in payment gateway callback
-$merchant_order_id   = (isset($_POST['merchant_order_id']) === true) ? $_POST['merchant_order_id'] : $_GET['merchant_order_id'];
-$razorpay_payment_id = $_POST['razorpay_payment_id'];
-
-// Validate Callback Invoice ID.
-$merchant_order_id = checkCbInvoiceID($merchant_order_id, $gatewayParams['name']);
-
-/**
-* Fetch amount to verify transaction
-*/
-# Fetch invoice to get the amount and userid
-$result = mysql_fetch_assoc(select_query('tblinvoices', '*', array("id"=>$merchant_order_id)));
-
-#check whether order is already paid or not, if paid then redirect to complete page
-if($result['status'] === 'Paid')
+// An empty key secret would make HMAC signatures forgeable, so never verify with one.
+if ((empty($gatewayParams['keyId']) === true) or
+    (empty($gatewayParams['keySecret']) === true))
 {
-    header("Location: ".$gatewayParams['systemurl']."/viewinvoice.php?id=" . $merchant_order_id); // nosemgrep : php.lang.security.non-literal-header.non-literal-header
-    
-    exit;
+    logTransaction($gatewayParams['name'], "Razorpay Key Id / Key Secret is not configured", "Configuration Error");
+    die("Gateway Not Configured");
 }
 
-$amount = $result['total'];
+// Retrieve data returned in payment gateway callback
+$merchant_order_id   = (isset($_POST['merchant_order_id']) === true) ? $_POST['merchant_order_id'] : ($_GET['merchant_order_id'] ?? null);
+$razorpay_payment_id = $_POST[RAZORPAY_PAYMENT_ID] ?? null;
+$razorpay_signature  = $_POST[RAZORPAY_SIGNATURE] ?? null;
 
-$error = "";
+if ((is_string($merchant_order_id) === false) or
+    (ctype_digit($merchant_order_id) === false))
+{
+    header('HTTP/1.1 400 Bad Request', true, 400);
+    die("Invalid Request");
+}
 
+$invoiceUrl = $gatewayParams['systemurl'] . "/viewinvoice.php?id=" . (int) $merchant_order_id;
+
+if ((is_string($razorpay_payment_id) === false) or
+    (preg_match('/^pay_[a-zA-Z0-9]+$/', $razorpay_payment_id) !== 1) or
+    (is_string($razorpay_signature) === false) or
+    ($razorpay_signature === ''))
+{
+    redirectToInvoice($invoiceUrl);
+}
+
+// Verify the signature before touching the invoice, so unauthenticated requests
+// learn nothing about which invoices exist or are paid.
 try
 {
-    verifySignature($merchant_order_id, $_POST, $gatewayParams);
-
-    # Successful
-    # Apply Payment to Invoice: invoiceid, transactionid, amount paid, fees, modulename
-    addInvoicePayment($merchant_order_id, $razorpay_payment_id, $amount, 0, $gatewayParams["name"]);
-
-    logTransaction($gatewayParams["name"], $_POST, "Successful"); # Save to Gateway Log: name, data array, status
+    $razorpayOrderId = verifySignature((int) $merchant_order_id, $razorpay_payment_id, $razorpay_signature, $gatewayParams);
 }
 catch (Errors\SignatureVerificationError $e)
 {
@@ -70,10 +72,90 @@ catch (Errors\SignatureVerificationError $e)
 
     # Unsuccessful
     # Save to Gateway Log: name, data array, status
-    logTransaction($gatewayParams["name"], $_POST, "Unsuccessful-".$error . ". Please check razorpay dashboard for Payment id: ".$_POST['razorpay_payment_id']);
+    logTransaction($gatewayParams["name"], $_POST, "Unsuccessful-" . $error . ". Please check razorpay dashboard for Payment id: " . $razorpay_payment_id);
+
+    redirectToInvoice($invoiceUrl);
 }
 
-header("Location: ".$gatewayParams['systemurl']."/viewinvoice.php?id=" . $merchant_order_id); // nosemgrep : php.lang.security.non-literal-header.non-literal-header
+// Validate Callback Invoice ID.
+$merchant_order_id = checkCbInvoiceID($merchant_order_id, $gatewayParams['name']);
+
+// Serialise concurrent callbacks/webhooks for this payment; the checks below and
+// addInvoicePayment() must run as one unit or a replayed callback credits twice.
+if (RZPPaymentLock::acquire($razorpay_payment_id) === false)
+{
+    logTransaction($gatewayParams["name"], $razorpay_payment_id, "Unsuccessful - Could not acquire payment lock");
+    redirectToInvoice($invoiceUrl);
+}
+
+if (RZPPaymentLock::isRecorded($razorpay_payment_id) === true)
+{
+    redirectToInvoice($invoiceUrl);
+}
+
+# Fetch invoice to check whether it is already paid
+$invoice = mysql_fetch_assoc(select_query('tblinvoices', 'status,userid', array("id" => $merchant_order_id)));
+
+if ($invoice['status'] === 'Paid')
+{
+    logTransaction($gatewayParams["name"], $_POST, "Invoice already paid - payment not recorded. Please check razorpay dashboard for Payment id: " . $razorpay_payment_id);
+    redirectToInvoice($invoiceUrl);
+}
+
+// Credit what Razorpay actually holds for this payment, not the invoice total.
+try
+{
+    $payment = getApiInstance($gatewayParams['keyId'], $gatewayParams['keySecret'])->payment->fetch($razorpay_payment_id);
+}
+catch (Exception $e)
+{
+    logTransaction($gatewayParams["name"], $e->getMessage(), "Unsuccessful - Fetch payment failed. Please check razorpay dashboard for Payment id: " . $razorpay_payment_id);
+    redirectToInvoice($invoiceUrl);
+}
+
+if (($payment['order_id'] !== $razorpayOrderId) or
+    (in_array($payment['status'], array('authorized', 'captured'), true) === false))
+{
+    $log = array(
+        'razorpay_payment_id' => $razorpay_payment_id,
+        'payment_order_id'    => $payment['order_id'],
+        'expected_order_id'   => $razorpayOrderId,
+        'payment_status'      => $payment['status'],
+    );
+    logTransaction($gatewayParams["name"], $log, "Unsuccessful - Payment does not match order or is not authorized/captured");
+    redirectToInvoice($invoiceUrl);
+}
+
+$amountPaid = round(((int) $payment['amount']) / 100, 2);
+
+// When "Convert To For Processing" is set, the Razorpay order is in the gateway
+// currency; convert back to the client's (invoice) currency before crediting.
+if (empty($gatewayParams['convertto']) === false)
+{
+    $client = mysql_fetch_assoc(select_query('tblclients', 'currency', array("id" => $invoice['userid'])));
+
+    if ((int) $client['currency'] !== (int) $gatewayParams['convertto'])
+    {
+        $amountPaid = convertCurrency($amountPaid, $gatewayParams['convertto'], $client['currency']);
+    }
+}
+
+# Successful
+# Apply Payment to Invoice: invoiceid, transactionid, amount paid, fees, modulename
+addInvoicePayment($merchant_order_id, $razorpay_payment_id, $amountPaid, 0, $gatewayParams["name"]);
+
+logTransaction($gatewayParams["name"], $_POST, "Successful"); # Save to Gateway Log: name, data array, status
+
+redirectToInvoice($invoiceUrl);
+
+/**
+ * @codeCoverageIgnore
+ */
+function redirectToInvoice($invoiceUrl)
+{
+    header("Location: " . $invoiceUrl); // nosemgrep : php.lang.security.non-literal-header.non-literal-header
+    exit;
+}
 
 /**
 * @codeCoverageIgnore
@@ -85,19 +167,16 @@ function getApiInstance($key,$keySecret)
 
 /**
  * Verify the signature on payment success
- * @param  int $order_no
- * @param  array $response
- * @param  array $gatewayParams
- * @return
+ * @param  int    $order_no
+ * @param  string $paymentId
+ * @param  string $signature
+ * @param  array  $gatewayParams
+ * @return string Razorpay order id the signature was verified against
+ * @throws Errors\SignatureVerificationError
  */
-function verifySignature(int $order_no, array $response, $gatewayParams)
+function verifySignature(int $order_no, string $paymentId, string $signature, $gatewayParams)
 {
     $api = getApiInstance($gatewayParams['keyId'], $gatewayParams['keySecret']);
-
-    $attributes = array(
-        RAZORPAY_PAYMENT_ID => $response[RAZORPAY_PAYMENT_ID],
-        RAZORPAY_SIGNATURE  => $response[RAZORPAY_SIGNATURE],
-    );
 
     $sessionKey = getOrderSessionKey($order_no);
     $razorpayOrderId = "";
@@ -108,19 +187,10 @@ function verifySignature(int $order_no, array $response, $gatewayParams)
     }
     else
     {
-        logTransaction($gatewayParams['name'], $sessionKey, "Session not found");
         try
         {
-            if (isset($order_no) === true)
-            {
-                $rzpOrderMapping = new RZPOrderMapping($gatewayParams['name']);
-                $razorpayOrderId = $rzpOrderMapping->getRazorpayOrderID($order_no);
-            }
-            else
-            {
-                $error = "merchant_order_id is not set";
-                logTransaction($gatewayParams['name'], $error, "Validation Failure");
-            }
+            $rzpOrderMapping = new RZPOrderMapping($gatewayParams['name']);
+            $razorpayOrderId = (string) $rzpOrderMapping->getRazorpayOrderID($order_no);
         }
         catch (Exception $e)
         {
@@ -128,6 +198,16 @@ function verifySignature(int $order_no, array $response, $gatewayParams)
         }
     }
 
-    $attributes[RAZORPAY_ORDER_ID] = $razorpayOrderId;
-    $api->utility->verifyPaymentSignature($attributes);
+    if ($razorpayOrderId === '')
+    {
+        throw new Errors\SignatureVerificationError('Razorpay order not found for invoice');
+    }
+
+    $api->utility->verifyPaymentSignature(array(
+        RAZORPAY_ORDER_ID   => $razorpayOrderId,
+        RAZORPAY_PAYMENT_ID => $paymentId,
+        RAZORPAY_SIGNATURE  => $signature,
+    ));
+
+    return $razorpayOrderId;
 }
