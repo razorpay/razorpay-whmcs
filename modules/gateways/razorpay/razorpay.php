@@ -80,6 +80,19 @@ catch (Errors\SignatureVerificationError $e)
 // Validate Callback Invoice ID.
 $merchant_order_id = checkCbInvoiceID($merchant_order_id, $gatewayParams['name']);
 
+// Fast path: an already-paid invoice needs no Razorpay API call or lock.
+// Not race-safe on its own; the same check under the payment lock below is authoritative.
+if (isInvoicePaid($merchant_order_id) === true)
+{
+    // A replay of the payment that paid it is expected; only log a different payment.
+    if (RZPPaymentLock::isRecorded($razorpay_payment_id) === false)
+    {
+        logTransaction($gatewayParams["name"], $_POST, "Invoice already paid - payment not recorded. Please check razorpay dashboard for Payment id: " . $razorpay_payment_id);
+    }
+
+    redirectToInvoice($invoiceUrl);
+}
+
 // Credit what Razorpay actually holds for this payment, not the invoice total.
 // Fetched before taking the payment lock, so a slow Razorpay API call never holds it.
 $payment = fetchPaymentWithRetry($gatewayParams, $razorpay_payment_id);
@@ -132,10 +145,7 @@ if (RZPPaymentLock::isRecorded($razorpay_payment_id) === true)
     redirectToInvoice($invoiceUrl);
 }
 
-# Fetch invoice to check whether it is already paid
-$invoice = mysql_fetch_assoc(select_query('tblinvoices', 'status', array("id" => $merchant_order_id)));
-
-if ($invoice['status'] === 'Paid')
+if (isInvoicePaid($merchant_order_id) === true)
 {
     logTransaction($gatewayParams["name"], $_POST, "Invoice already paid - payment not recorded. Please check razorpay dashboard for Payment id: " . $razorpay_payment_id);
     redirectToInvoice($invoiceUrl);
@@ -156,6 +166,18 @@ function redirectToInvoice($invoiceUrl)
 {
     header("Location: " . $invoiceUrl); // nosemgrep : php.lang.security.non-literal-header.non-literal-header
     exit;
+}
+
+/**
+ * Single definition of "already paid", shared by the fast path and the locked check.
+ * @param  int $invoiceId
+ * @return bool
+ */
+function isInvoicePaid($invoiceId)
+{
+    $invoice = mysql_fetch_assoc(select_query('tblinvoices', 'status', array("id" => $invoiceId)));
+
+    return $invoice['status'] === 'Paid';
 }
 
 /**
