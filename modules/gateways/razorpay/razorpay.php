@@ -80,6 +80,21 @@ catch (Errors\SignatureVerificationError $e)
 // Validate Callback Invoice ID.
 $merchant_order_id = checkCbInvoiceID($merchant_order_id, $gatewayParams['name']);
 
+// Fast path: an already-paid invoice needs no Razorpay API call or lock.
+// Not race-safe on its own; the same check under the payment lock below is authoritative.
+$invoice = mysql_fetch_assoc(select_query('tblinvoices', 'status', array("id" => $merchant_order_id)));
+
+if ($invoice['status'] === 'Paid')
+{
+    // A replay of the payment that paid it is expected; only log a different payment.
+    if (RZPPaymentLock::isRecorded($razorpay_payment_id) === false)
+    {
+        logTransaction($gatewayParams["name"], $_POST, "Invoice already paid - payment not recorded. Please check razorpay dashboard for Payment id: " . $razorpay_payment_id);
+    }
+
+    redirectToInvoice($invoiceUrl);
+}
+
 // Credit what Razorpay actually holds for this payment, not the invoice total.
 // Fetched before taking the payment lock, so a slow Razorpay API call never holds it.
 $payment = fetchPaymentWithRetry($gatewayParams, $razorpay_payment_id);
